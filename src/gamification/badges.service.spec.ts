@@ -68,3 +68,82 @@ describe('BadgesService idempotent awarding', () => {
     await expect(service.awardBadge('user-1', 'badge-1')).rejects.toThrow('connection lost');
   });
 });
+
+describe('BadgesService revokeBadge', () => {
+  let service: BadgesService;
+  let badgeAwardRepository: {
+    findOne: jest.Mock;
+    insert: jest.Mock;
+    save: jest.Mock;
+  };
+  let auditLogRepository: {
+    insert: jest.Mock;
+  };
+
+  beforeEach(() => {
+    badgeAwardRepository = {
+      findOne: jest.fn(),
+      insert: jest.fn(),
+      save: jest.fn(),
+    };
+    auditLogRepository = {
+      insert: jest.fn(),
+    };
+
+    service = new BadgesService(badgeAwardRepository as any, auditLogRepository as any);
+  });
+
+  it('revokes an active badge award and writes an audit entry', async () => {
+    const award = { id: 'award-1', userId: 'user-1', badgeId: 'badge-1', revokedAt: null };
+    badgeAwardRepository.findOne.mockResolvedValue(award);
+    badgeAwardRepository.save.mockResolvedValue({ ...award, revokedAt: new Date() });
+    auditLogRepository.insert.mockResolvedValue({ identifiers: [{ id: 1 }] });
+
+    const result = await service.revokeBadge('award-1', 'admin-1');
+
+    expect(badgeAwardRepository.findOne).toHaveBeenCalledWith({ where: { id: 'award-1' } });
+    expect(badgeAwardRepository.save).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'award-1', revokedAt: expect.any(Date) }),
+    );
+    expect(auditLogRepository.insert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'badge.revoked',
+        actorId: 'admin-1',
+        targetId: 'award-1',
+      }),
+    );
+    expect(result).toEqual({ revoked: true, alreadyRevoked: false });
+  });
+
+  it('is idempotent when the badge award is already revoked', async () => {
+    const award = {
+      id: 'award-1',
+      userId: 'user-1',
+      badgeId: 'badge-1',
+      revokedAt: new Date('2026-01-01T00:00:00.000Z'),
+    };
+    badgeAwardRepository.findOne.mockResolvedValue(award);
+
+    const result = await service.revokeBadge('award-1', 'admin-1');
+
+    expect(result).toEqual({ revoked: false, alreadyRevoked: true });
+    expect(badgeAwardRepository.save).not.toHaveBeenCalled();
+    expect(auditLogRepository.insert).not.toHaveBeenCalled();
+  });
+
+  it('does not write duplicate audit entries on repeated revoke calls', async () => {
+    const award = { id: 'award-1', userId: 'user-1', badgeId: 'badge-1', revokedAt: null };
+    badgeAwardRepository.findOne
+      .mockResolvedValueOnce(award)
+      .mockResolvedValueOnce({ ...award, revokedAt: new Date() });
+    badgeAwardRepository.save.mockResolvedValue({ ...award, revokedAt: new Date() });
+    auditLogRepository.insert.mockResolvedValue({ identifiers: [{ id: 1 }] });
+
+    const first = await service.revokeBadge('award-1', 'admin-1');
+    const second = await service.revokeBadge('award-1', 'admin-1');
+
+    expect(first).toEqual({ revoked: true, alreadyRevoked: false });
+    expect(second).toEqual({ revoked: false, alreadyRevoked: true });
+    expect(auditLogRepository.insert).toHaveBeenCalledTimes(1);
+  });
+});

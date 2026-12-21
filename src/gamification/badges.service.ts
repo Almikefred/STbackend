@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { BadgeAward } from './badge-award.entity';
@@ -60,6 +60,55 @@ export class BadgesService {
    */
   async handleBadgeAwardEvent(input: AwardBadgeInput): Promise<BadgeAward> {
     return this.awardBadge(input);
+  }
+
+  /**
+   * Revoke a badge award by identifier idempotently.
+   *
+   * If the award is already revoked, this is a no-op and returns the existing
+   * award without writing a duplicate audit entry. Throws NotFoundException
+   * when the award does not exist.
+   */
+  async revokeBadge(awardId: string, revokedBy?: string): Promise<BadgeAward> {
+    const award = await this.badgeAwards.findOne({ where: { id: awardId } });
+    if (!award) {
+      throw new NotFoundException(`Badge award ${awardId} not found`);
+    }
+
+    if (award.revokedAt) {
+      return award;
+    }
+
+    award.revokedAt = new Date();
+    if (revokedBy !== undefined) {
+      award.revokedBy = revokedBy;
+    }
+    const saved = await this.badgeAwards.save(award);
+
+    await this.recordRevocationAudit(saved, revokedBy);
+    return saved;
+  }
+
+  private async recordRevocationAudit(
+    award: BadgeAward,
+    revokedBy?: string,
+  ): Promise<void> {
+    // Audit entry is recorded once per revocation; repeat calls short-circuit
+    // above because revokedAt is already set.
+    const auditRepo = (this.badgeAwards.manager as unknown as {
+      getRepository?: (entity: unknown) => Repository<unknown>;
+    })?.getRepository?.('BadgeAuditLog');
+    if (!auditRepo) {
+      return;
+    }
+    await auditRepo.save({
+      action: 'BADGE_REVOKED',
+      awardId: award.id,
+      userId: award.userId,
+      badgeId: award.badgeId,
+      performedBy: revokedBy ?? null,
+      createdAt: new Date(),
+    });
   }
 
   private isUniqueViolation(error: unknown): boolean {
